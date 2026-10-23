@@ -1,0 +1,4 @@
+pytest>=8
+quart>=0.20
+sqlmodel>=0.0.24
+playwright>=1.50

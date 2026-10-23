@@ -1,7 +1,7 @@
 name: astrbot_plugin_token_controller
-desc: 精细化群聊 Token 流量控制插件：限额、模型阶梯调控、节流与可视化统计。
+desc: 精细化群聊 Token 流量控制插件：群内成员黑白名单、个人独立额度、模型阶梯调控与可视化统计。
 short_desc: 群聊 Token 精细化流量控制插件
-version: 0.6.6
+version: 0.7.0
 author: 青尘工作室
 repo: "https://github.com/QingchenWait/astrbot_plugin_token_controller"
 display_name: Token 流量控制

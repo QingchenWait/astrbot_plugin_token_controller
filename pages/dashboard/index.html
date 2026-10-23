@@ -20,6 +20,28 @@
         --blue: #2d6cdf;
       }
 
+      .member-policy-fields {
+        border: 1px solid var(--line);
+        padding: 14px;
+        min-width: 0;
+        display: grid;
+        gap: 8px;
+      }
+      #groupSettingsOverlay .modal { width: min(640px, 100%); }
+      .member-policy-fields textarea { width: 100%; resize: vertical; }
+      .member-limit-row {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+        gap: 8px;
+        margin-bottom: 8px;
+      }
+      .member-limit-row input { min-width: 0; width: 100%; }
+      #memberWhitelistWarning { color: var(--yellow-dark); }
+      @media (max-width: 480px) {
+        .member-limit-row { grid-template-columns: minmax(0, 1fr) auto; }
+        .member-limit-row .member-id { grid-column: 1 / -1; }
+      }
+
       * {
         box-sizing: border-box;
       }
@@ -1452,7 +1474,25 @@
                 </span>
               </label>
             </div>
-            <div id="groupSettingsToast" class="toast"></div>
+            <fieldset id="memberPolicyFields" class="group-settings-section member-policy-fields" disabled>
+              <legend class="group-settings-section-title">本群成员黑白名单与额度</legend>
+              <div class="group-settings-hint">仅在本群生效，黑名单优先。白名单成员仍受个人额度、群总额度和 @bot 策略限制。</div>
+              <label for="memberBlacklist">黑名单（禁止调用 LLM）</label>
+              <textarea id="memberBlacklist" class="field" rows="2" placeholder="QQ 号或平台用户 ID，支持逗号、空格、换行分隔"></textarea>
+              <label class="switch group-settings-checkbox">
+                <input id="memberWhitelistEnabled" type="checkbox" />
+                <span>启用准入白名单（仅允许以下成员）</span>
+              </label>
+              <label for="memberWhitelist">白名单</label>
+              <textarea id="memberWhitelist" class="field" rows="2" placeholder="关闭准入限制后，名单仍会保留"></textarea>
+              <div id="memberWhitelistWarning" class="group-settings-hint" role="status"></div>
+              <div class="config-name">个人每日 token 额度</div>
+              <div id="memberLimitDefault" class="group-settings-hint"></div>
+              <div class="group-settings-hint">添加规则覆盖全局个人额度；-1 不限制个人用量，0 禁止调用。删除规则恢复全局个人额度，不清空已用量。</div>
+              <div id="memberLimitRows"></div>
+              <button id="addMemberLimitBtn" class="action-button" type="button">添加成员额度</button>
+            </fieldset>
+            <div id="groupSettingsToast" class="toast" role="status"></div>
           </div>
         </div>
       </section>
@@ -1468,6 +1508,8 @@
 
     <script>
       const api = window.AstrBotPluginPage;
+      let groupSettingsRequestId = 0;
+      let initialMemberPolicy = "";
       const state = {
         config: {},
         draft: {},
@@ -2213,7 +2255,7 @@
 
           const track = document.createElement("div");
           track.className = "user-usage-bar-track";
-          track.title = "点击查看对话数据";
+          track.title = `点击查看对话数据；个人额度：${user.user_limit < 0 ? "不限制" : user.user_limit_display || user.user_limit}（${user.has_custom_user_limit ? "本群独立设置" : "全局默认"}）`;
 
           const bar = document.createElement("div");
           bar.className = "user-usage-bar";
@@ -2727,7 +2769,87 @@
         setRemarkToast("");
       }
 
+      function splitMemberIds(value) {
+        return [...new Set(value.trim().split(/[\s,，;；]+/).filter(Boolean))];
+      }
+
+      function updateMemberWhitelistWarning() {
+        const enabled = document.getElementById("memberWhitelistEnabled").checked;
+        const empty = !splitMemberIds(document.getElementById("memberWhitelist").value).length;
+        document.getElementById("memberWhitelistWarning").textContent = enabled && empty
+          ? "白名单已启用且为空：保存后，本群所有成员的 LLM 请求都会被阻断。" : "";
+      }
+
+      function addMemberLimitRow(userId = "", limit = "") {
+        const row = document.createElement("div");
+        row.className = "member-limit-row";
+        const member = document.createElement("input");
+        member.className = "field member-id";
+        member.type = "text";
+        member.maxLength = 64;
+        member.placeholder = "QQ 号 / 平台用户 ID";
+        member.setAttribute("aria-label", "成员用户 ID");
+        member.value = userId;
+        const quota = document.createElement("input");
+        quota.className = "field member-quota";
+        quota.type = "number";
+        quota.min = "-1";
+        quota.max = "9007199254740991";
+        quota.step = "1";
+        quota.placeholder = "每日 token 额度";
+        quota.setAttribute("aria-label", "个人每日 token 额度");
+        quota.value = limit;
+        const remove = document.createElement("button");
+        remove.className = "action-button";
+        remove.type = "button";
+        remove.textContent = "删除";
+        remove.addEventListener("click", () => row.remove());
+        row.append(member, quota, remove);
+        document.getElementById("memberLimitRows").append(row);
+      }
+
+      function renderMemberPolicy(policy = {}, defaultLimit = -1) {
+        document.getElementById("memberBlacklist").value = (policy.blacklist || []).join("\n");
+        document.getElementById("memberWhitelist").value = (policy.whitelist || []).join("\n");
+        document.getElementById("memberWhitelistEnabled").checked = Boolean(policy.whitelist_enabled);
+        document.getElementById("memberLimitRows").replaceChildren();
+        Object.entries(policy.limits || {}).forEach(([user, limit]) => addMemberLimitRow(user, limit));
+        document.getElementById("memberLimitDefault").textContent = `全局个人额度：${defaultLimit < 0 ? "不限制" : `${defaultLimit} token / 天`}`;
+        updateMemberWhitelistWarning();
+        initialMemberPolicy = JSON.stringify(readMemberPolicy());
+      }
+
+      function readMemberPolicy() {
+        const policy = {
+          whitelist_enabled: document.getElementById("memberWhitelistEnabled").checked,
+          blacklist: splitMemberIds(document.getElementById("memberBlacklist").value),
+          whitelist: splitMemberIds(document.getElementById("memberWhitelist").value),
+          limits: Object.create(null),
+        };
+        const validId = (id) => /^[A-Za-z0-9_-]{1,64}$/.test(id);
+        if (![...policy.blacklist, ...policy.whitelist].every(validId)) {
+          throw new Error("用户 ID 需为 1–64 位字母、数字、下划线或短横线。");
+        }
+        document.querySelectorAll(".member-limit-row").forEach((row) => {
+          const userId = row.querySelector(".member-id").value.trim();
+          const rawLimit = row.querySelector(".member-quota").value.trim();
+          if (!userId && !rawLimit) return;
+          if (!validId(userId)) throw new Error("请填写有效的成员用户 ID。");
+          if (Object.hasOwn(policy.limits, userId)) throw new Error(`用户 ${userId} 的额度重复。`);
+          const limit = Number(rawLimit);
+          if (!rawLimit || !Number.isSafeInteger(limit) || limit < -1) {
+            throw new Error(`用户 ${userId} 的额度必须为 -1 或非负安全整数。`);
+          }
+          policy.limits[userId] = limit;
+        });
+        return policy;
+      }
+
       async function openGroupSettings(group) {
+        const requestId = ++groupSettingsRequestId;
+        document.getElementById("saveGroupSettingsBtn").disabled = true;
+        document.getElementById("memberPolicyFields").disabled = true;
+        renderMemberPolicy();
         state.currentSettingsGroupId = String(group.group_id || "");
         groupSettingsTarget.textContent = `QQ 群号：${state.currentSettingsGroupId}`;
         groupLimitInput.value = group.primary_limit_tokens ?? group.global_limit_tokens ?? "";
@@ -2756,6 +2878,10 @@
           const payload = await api.apiGet("group-settings", {
             group_id: state.currentSettingsGroupId,
           });
+          if (requestId !== groupSettingsRequestId) return;
+          renderMemberPolicy(payload.user_policy, payload.global_user_daily_token_limit);
+          document.getElementById("memberPolicyFields").disabled = false;
+          document.getElementById("saveGroupSettingsBtn").disabled = false;
           groupLimitInput.value = String(payload.daily_token_limit ?? "");
           state.currentSettingsInitialLimit = Number.parseInt(
             groupLimitInput.value || "0",
@@ -2776,6 +2902,7 @@
             : `当前显示全局上限：${payload.global_daily_token_limit_display || ""}`;
           updateGroupContextLimitValue();
         } catch (error) {
+          if (requestId !== groupSettingsRequestId) return;
           setGroupSettingsToast(error.message || String(error), true);
         }
 
@@ -2786,6 +2913,7 @@
       }
 
       function closeGroupSettings() {
+        ++groupSettingsRequestId;
         groupSettingsOverlay.classList.remove("open");
         state.currentSettingsGroupId = "";
         state.currentSettingsInitialLimit = null;
@@ -2851,9 +2979,13 @@
       }
 
       async function saveGroupSettings() {
-        if (!state.currentSettingsGroupId) return;
+        if (!state.currentSettingsGroupId || document.getElementById("saveGroupSettingsBtn").disabled) return;
+        const requestId = groupSettingsRequestId;
 
         try {
+          const userPolicy = readMemberPolicy();
+          const policyChanged = JSON.stringify(userPolicy) !== initialMemberPolicy;
+          document.getElementById("saveGroupSettingsBtn").disabled = true;
           setGroupSettingsToast("保存中...");
           const value = Number.parseInt(groupLimitInput.value || "0", 10);
           const nextValue = Number.isNaN(value) ? 0 : value;
@@ -2866,7 +2998,8 @@
             nextOnlyAtBot === state.currentSettingsInitialOnlyAtBot &&
             nextContextLimit05 === state.currentSettingsInitialContextLimit05 &&
             nextPromptCache === state.currentSettingsInitialPromptCache &&
-            nextDeepSeekCache === state.currentSettingsInitialDeepSeekCache
+            nextDeepSeekCache === state.currentSettingsInitialDeepSeekCache &&
+            !policyChanged
           ) {
             closeGroupSettings();
             return;
@@ -2874,6 +3007,7 @@
           const payload = {
             group_id: state.currentSettingsGroupId,
           };
+          if (policyChanged) payload.user_policy = userPolicy;
           if (nextValue !== state.currentSettingsInitialLimit) {
             payload.daily_token_limit = nextValue;
           }
@@ -2890,10 +3024,12 @@
             payload.deepseek_cache_strategy = nextDeepSeekCache;
           }
           await api.apiPost("group-settings", payload);
-          closeGroupSettings();
+          if (requestId === groupSettingsRequestId) closeGroupSettings();
           await loadUsage();
         } catch (error) {
-          setGroupSettingsToast(error.message || String(error), true);
+          if (requestId === groupSettingsRequestId) setGroupSettingsToast(error.message || String(error), true);
+        } finally {
+          if (requestId === groupSettingsRequestId) document.getElementById("saveGroupSettingsBtn").disabled = false;
         }
       }
 
@@ -2915,6 +3051,9 @@
         }
       }
 
+      document.getElementById("addMemberLimitBtn").addEventListener("click", () => addMemberLimitRow());
+      document.getElementById("memberWhitelistEnabled").addEventListener("change", updateMemberWhitelistWarning);
+      document.getElementById("memberWhitelist").addEventListener("input", updateMemberWhitelistWarning);
       document.getElementById("openConfigBtn").addEventListener("click", openConfig);
       document.getElementById("openStrategyBtn").addEventListener("click", openStrategy);
       document.getElementById("openHistoryBtn").addEventListener("click", openHistory);

@@ -20,7 +20,7 @@
   "user_daily_token_limit": {
     "description": "单个用户每日用量上限",
     "type": "int",
-    "hint": "单位为 token。仅统计单个群聊内单个用户当前刷新周期的用量；设置为 -1 时不限制单个用户用量。超过上限后静默阻断该用户在该群内发起的 LLM 请求。",
+    "hint": "全局默认个人额度，单位为 token，仅统计单群内当前刷新周期的用量。-1 不限制个人用量，0 禁止调用。可在 Plugin Page 的群聊个性化配置中为成员设置独立额度和黑白名单。",
     "default": -1
   },
   "over_limit_policy": {
