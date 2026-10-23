@@ -1971,9 +1971,11 @@ class UserStatsMixin:
         if not isinstance(users, dict):
             users = {}
         rows = []
-        user_daily_limit = int(self._user_daily_limit())
-        limit_enabled = user_daily_limit >= 0
+        group_settings = self._load_group_settings()
+        policy = self._group_user_policy(group_id, group_settings)
         for user_id, tokens in totals.items():
+            user_daily_limit = self._user_daily_limit_for_group_user(group_id, user_id, group_settings)
+            limit_enabled = user_daily_limit >= 0
             normalized_tokens = max(0, int(tokens or 0))
             if normalized_tokens <= 0:
                 continue
@@ -1992,6 +1994,7 @@ class UserStatsMixin:
                     "over_user_limit": limit_enabled
                     and normalized_tokens >= user_daily_limit,
                     "user_limit": user_daily_limit,
+                    "has_custom_user_limit": user_id in policy.get("limits", {}),
                     "user_limit_display": (
                         _format_user_tokens(user_daily_limit)
                         if limit_enabled

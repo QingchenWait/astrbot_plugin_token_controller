@@ -31,10 +31,12 @@ try:
     from .backend.history_stats import HistoryStatsMixin
     from .backend.user_limits import UserLimitMixin
     from .backend.user_stats import UserStatsMixin
+    from .backend.user_policy import normalize_user_policy
 except ImportError:  # pragma: no cover - compatible with direct module loading.
     from backend.history_stats import HistoryStatsMixin
     from backend.user_limits import UserLimitMixin
     from backend.user_stats import UserStatsMixin
+    from backend.user_policy import normalize_user_policy
 
 
 PLUGIN_NAME = "astrbot_plugin_token_controller"
@@ -96,7 +98,7 @@ CONFIG_SCHEMA: dict[str, dict[str, Any]] = {
     "user_daily_token_limit": {
         "description": "单个用户每日用量上限",
         "type": "int",
-        "hint": "单位为 token。仅统计单个群聊内单个用户当前刷新周期的用量；设置为 -1 时不限制单个用户用量。超过上限后静默阻断该用户在该群内发起的 LLM 请求。",
+        "hint": "全局默认个人额度，单位为 token，仅统计单群内当前刷新周期的用量。-1 不限制个人用量，0 禁止调用。可在 Plugin Page 的群聊个性化配置中为成员设置独立额度和黑白名单。",
         "default": -1,
     },
     "over_limit_policy": {
@@ -470,6 +472,12 @@ class Main(UserLimitMixin, UserStatsMixin, HistoryStatsMixin, Star):
                     item[GROUP_SETTING_PROMPT_CACHE_KEY_STRATEGY] = True
                 if bool(value.get(GROUP_SETTING_DEEPSEEK_CACHE_STRATEGY, False)):
                     item[GROUP_SETTING_DEEPSEEK_CACHE_STRATEGY] = True
+                if "user_policy" in value:
+                    try:
+                        item["user_policy"] = normalize_user_policy(value["user_policy"])
+                    except ValueError as exc:
+                        logger.error("群 %s 的成员规则损坏，暂停成员 LLM 准入: %s", normalized_group_id, exc)
+                        item["user_policy"] = normalize_user_policy({"whitelist_enabled": True})
                 if item:
                     settings[normalized_group_id] = item
                 continue
@@ -625,15 +633,8 @@ class Main(UserLimitMixin, UserStatsMixin, HistoryStatsMixin, Star):
         current_settings = self._load_group_settings()
         next_settings: dict[str, dict[str, Any]] = {}
         for group_id, settings in current_settings.items():
-            item: dict[str, Any] = {}
-            if bool(settings.get(GROUP_SETTING_ONLY_AT_BOT, False)):
-                item[GROUP_SETTING_ONLY_AT_BOT] = True
-            if bool(settings.get(GROUP_SETTING_CONTEXT_LIMIT_05, False)):
-                item[GROUP_SETTING_CONTEXT_LIMIT_05] = True
-            if bool(settings.get(GROUP_SETTING_PROMPT_CACHE_KEY_STRATEGY, False)):
-                item[GROUP_SETTING_PROMPT_CACHE_KEY_STRATEGY] = True
-            if bool(settings.get(GROUP_SETTING_DEEPSEEK_CACHE_STRATEGY, False)):
-                item[GROUP_SETTING_DEEPSEEK_CACHE_STRATEGY] = True
+            item = dict(settings)
+            item.pop(GROUP_SETTING_DAILY_LIMIT, None)
             if item:
                 next_settings[group_id] = item
         for group_id, limit in limits.items():
@@ -2344,6 +2345,8 @@ class Main(UserLimitMixin, UserStatsMixin, HistoryStatsMixin, Star):
         return _ok(
             {
                 "group_id": group_id,
+                "user_policy": normalize_user_policy(self._group_user_policy(group_id, group_settings)),
+                "global_user_daily_token_limit": self._user_daily_limit(),
                 "daily_token_limit": effective_limit,
                 "daily_token_limit_display": _format_tokens(effective_limit),
                 "global_daily_token_limit": global_limit,
@@ -2406,6 +2409,7 @@ class Main(UserLimitMixin, UserStatsMixin, HistoryStatsMixin, Star):
                     "custom_daily_token_limit_display": "",
                     "group_limits": group_limits,
                     "group_settings": group_settings,
+                    "user_policy": normalize_user_policy(self._group_user_policy(group_id, group_settings)),
                     "only_at_bot_llm": self._group_only_at_bot_llm(
                         group_id,
                         group_settings,
@@ -2434,6 +2438,11 @@ class Main(UserLimitMixin, UserStatsMixin, HistoryStatsMixin, Star):
             )
 
         current_group_settings = dict(group_settings.get(group_id, {}))
+        if "user_policy" in payload:
+            try:
+                current_group_settings["user_policy"] = normalize_user_policy(payload["user_policy"])
+            except ValueError as exc:
+                return _error(str(exc))
         if "daily_token_limit" in payload:
             try:
                 next_daily_limit = max(
@@ -2519,6 +2528,7 @@ class Main(UserLimitMixin, UserStatsMixin, HistoryStatsMixin, Star):
                 ),
                 "group_limits": group_limits,
                 "group_settings": group_settings,
+                "user_policy": normalize_user_policy(self._group_user_policy(group_id, group_settings)),
                 "only_at_bot_llm": self._group_only_at_bot_llm(
                     group_id,
                     group_settings,
@@ -2543,6 +2553,8 @@ class Main(UserLimitMixin, UserStatsMixin, HistoryStatsMixin, Star):
 
     @filter.on_waiting_llm_request(priority=1000)
     async def on_waiting_llm_request(self, event: AstrMessageEvent) -> None:
+        if self._block_user_access_if_needed(event, "waiting_llm_request"):
+            return
         if self._block_group_only_at_bot_invocation_if_needed(
             event,
             "waiting_llm_request",
@@ -2550,6 +2562,7 @@ class Main(UserLimitMixin, UserStatsMixin, HistoryStatsMixin, Star):
             return
         self._remember_user_usage_event(event)
         if await self._block_user_daily_limit_if_needed(event, "waiting_llm_request"):
+            self._cleanup_temp_context_provider(event)
             return
         await self._maybe_sync_history_stats()
         await self._maybe_sync_user_stats()
@@ -2604,6 +2617,8 @@ class Main(UserLimitMixin, UserStatsMixin, HistoryStatsMixin, Star):
         event: AstrMessageEvent,
         req: ProviderRequest,
     ) -> None:
+        if self._block_user_access_if_needed(event, "llm_request"):
+            return
         conversation_id = (
             req.conversation.cid
             if getattr(req, "conversation", None) is not None

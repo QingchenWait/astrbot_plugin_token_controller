@@ -1,6 +1,38 @@
 # STRUCTURE
 
-本文档记录 v0.6.6 当前插件结构、内部 API、页面元素映射和主要函数职责。历史版本增量已合并到当前结构说明中，不再按 v0.6.1 与 v0.6.2-v0.6.6 分段维护。
+本文档记录插件结构、内部 API、页面元素映射和主要函数职责。以下为 v0.7.0 成员规则扩展，其余章节记录继承的 v0.6.6 实现。
+
+## v0.7.0 实现分析与扩展
+
+上游用 `main.py` 的两个 LLM 钩子控制请求：`on_waiting_llm_request` 在供应商选择前检查，`on_llm_request` 在请求发出前兜底检查。群级限额从 AstrBot 原生 `ProviderStat` 查询，达到额度后停止请求或切换回退模型。`backend/user_stats.py` 按群与成员归因，结合实时查询和近 48 小时的持久化小时桶计算用量；`backend/user_limits.py` 原先只读取全局统一个人额度。
+
+本次保留统计和群级策略链路，新增以下部分：
+
+- `backend/user_policy.py`：独立的成员规则校验、黑白名单决策和额度选择，不依赖 AstrBot。支持 QQ 数字号和 QQ 官方适配器的平台用户 ID，保留字符串 ID，避免大整数失真。
+- `backend/user_limits.py`：按群读取 `user_policy`；两个钩子首先检查准入，再使用成员独立额度或全局个人额度进行限流。`-1` 跳过个人用量查询，`0` 直接阻断；其他情况继续复用原统计窗口与用量合并逻辑。
+- `main.py`：群配置规范化、保存、备份恢复均保留 `user_policy`。保存旧式群额度和重置群总额度不删除成员规则。新 API 输入校验失败时整次请求不写入；已存储的成员规则结构损坏时记录错误，并将该群准入限制为启用的空白名单，待管理员修正。
+- `backend/user_stats.py`：统计行的 `user_limit`、`user_limit_display`、`over_user_limit` 使用成员实际额度，新增 `has_custom_user_limit`。
+- `pages/dashboard/index.html`：群设置弹窗增加黑白名单和可增删的个人额度表；加载完成前禁止保存，过期加载结果不会覆盖已切换的弹窗；客户端校验重复 ID 和整数额度。成员规则随其他群设置一次提交。
+
+成员规则数据示例（位于 `group_limits.json`，同样备份到 `_plugin_page_group_settings`）：
+
+```json
+{
+  "123456": {
+    "daily_token_limit": 1000000,
+    "user_policy": {
+      "whitelist_enabled": true,
+      "blacklist": ["10003"],
+      "whitelist": ["10001", "10002"],
+      "limits": {"10001": 50000, "10002": 200000}
+    }
+  }
+}
+```
+
+`GET /astrbot_plugin_token_controller/group-settings?group_id=123456` 返回完整 `user_policy` 及 `global_user_daily_token_limit`。`POST` 同路径接受 `group_id` 和可选的 `user_policy`；提供时完整替换该群成员规则，省略时保留原值。传入空对象恢复默认准入及全局个人额度；传入 `{"whitelist_enabled": true}` 则禁止所有成员。该对象内仅支持上述四个字段，`limits` 值必须为 -1 或非负整数，最大为 JavaScript 安全整数 9007199254740991。沿用 Plugin Page API 注册机制和宿主访问控制，无新增公开服务。
+
+规则作用于 `limited_groups` 内的 QQ 群，优先级为黑名单 → 准入白名单 → 个人额度 → 原群级策略。白名单不是额度豁免。每次请求仍在统计结果基础上检查，未引入并发预留或响应 token 硬截断机制。
 
 ## 文件结构
 
@@ -17,6 +49,7 @@ astrbot_plugin_token_controller/
 │   ├── __init__.py
 │   ├── history_stats.py
 │   ├── user_limits.py
+│   ├── user_policy.py
 │   └── user_stats.py
 └── pages/
     └── dashboard/
